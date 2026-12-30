@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import os
 import queue
+import random
 import re
 import signal
 import subprocess
+import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from .config import Settings, safe_category
+from .config import Settings, effective_playlist_mode, playlist_archive_key, safe_category, youtube_ids
 from .repository import JobRepository, now_iso
 
 _PROGRESS = re.compile(r"(?P<percent>\d+(?:\.\d+)?)%", re.I)
@@ -18,7 +21,28 @@ _PROGRESS_SPEED = re.compile(r"\bat\s+(?P<speed>[^\s]+)", re.I)
 _PROGRESS_ETA = re.compile(r"\bETA\s+(?P<eta>[^\s]+)", re.I)
 _DESTINATION = re.compile(r"Destination:\s+(.+)$")
 _TITLE = re.compile(r"__YTPI_TITLE__(.+)$")
+_FILEPATH = re.compile(r"__YTPI_FILEPATH__(.+)$")
+_ARCHIVED = re.compile(r"has already been recorded in the archive")
+_PLAYLIST_ITEMS = re.compile(r"Playlist .*: Downloading (\d+) items?\b")
 _MERGED_FILE = re.compile(r"Merging formats into [\"'](.+)[\"']")
+_RATE_LIMIT = re.compile(r"HTTP Error (429|402|403)\b|\b(429|402) Client Error|Too Many Requests", re.I)
+_RATE_LIMIT_MESSAGES = {
+    "429": "YouTube is rate-limiting this IP address (HTTP 429). Retry later, or configure YTPI_COOKIES_FILE "
+           "(plus YTPI_USER_AGENT and YTPI_SOURCE_ADDRESS) from a browser session on the same IP.",
+    "402": "YouTube is blocking this IP address (HTTP 402). Solve the CAPTCHA in a browser from the same IP, then "
+           "configure YTPI_COOKIES_FILE and YTPI_USER_AGENT, or retry later.",
+    "403": "Access was forbidden (HTTP 403), often Cloudflare/anti-bot blocking. Refresh cookies from the same IP "
+           "within 30 minutes and set YTPI_COOKIES_FILE and the browser's full YTPI_USER_AGENT, or retry later.",
+}
+
+
+def detect_rate_limit(lines: list[str]) -> str | None:
+    """Return the blocking HTTP status (``"429"``, ``"402"`` or ``"403"``) found in yt-dlp output, if any."""
+    for line in reversed(lines):
+        match = _RATE_LIMIT.search(line)
+        if match:
+            return match.group(1) or match.group(2) or "429"
+    return None
 
 
 def _parse_progress_line(line: str) -> dict[str, Any] | None:
@@ -119,6 +143,73 @@ class DownloadManager:
     def _output_tail(self, lines: list[str]) -> str:
         return "\n".join(lines)[-self.settings.max_output_chars:]
 
+    def _embed_thumbnail(self, media_path: Path) -> str | None:
+        media_path = media_path.resolve()
+        if not media_path.is_relative_to(self.settings.downloads_dir.resolve()) or not media_path.is_file():
+            return None
+        thumbnail_path = media_path.with_name(f"{media_path.stem}-thumb.jpg")
+        if not thumbnail_path.is_file():
+            return None
+
+        extension = media_path.suffix.lower()
+        if extension not in {".mp3", ".mp4", ".m4a", ".m4v", ".mov", ".mkv", ".mka"}:
+            return None
+
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=media_path.parent, suffix=extension, delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+            temporary_path.unlink()
+            command = [self.settings.ffmpeg_path or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                       "-i", str(media_path)]
+            if extension not in {".mkv", ".mka"}:
+                command += ["-i", str(thumbnail_path)]
+            command += ["-map", "0"]
+            if extension not in {".mkv", ".mka"}:
+                command += ["-map", "1:v:0"]
+            command += ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]
+            if extension in {".mp4", ".m4a", ".m4v", ".mov"}:
+                video_index = "0" if extension == ".m4a" else "1"
+                command += [f"-disposition:v:{video_index}", "attached_pic"]
+            elif extension in {".mkv", ".mka"}:
+                command += ["-attach", str(thumbnail_path), "-metadata:s:t", "mimetype=image/jpeg",
+                            "-metadata:s:t", "filename=cover.jpg"]
+            else:
+                command += ["-id3v2_version", "3", "-metadata:s:v", "title=Album cover",
+                            "-metadata:s:v", "comment=Cover (front)"]
+            command.append(str(temporary_path))
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=self.settings.timeout_seconds, check=False)
+            if result.returncode != 0 or not temporary_path.is_file():
+                return f"Thumbnail sidecar saved; embedding failed for {media_path.name}."
+            os.replace(temporary_path, media_path)
+            return f"Embedded thumbnail in {media_path.name}; kept {thumbnail_path.name}."
+        except (OSError, subprocess.TimeoutExpired):
+            return f"Thumbnail sidecar saved; embedding failed for {media_path.name}."
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+    def _rate_limit_delay(self, attempt: int) -> float:
+        base = self.settings.rate_limit_backoff_seconds
+        cap = self.settings.rate_limit_backoff_cap_seconds
+        if base <= 0 or cap <= 0:
+            return 0
+        delay = min(cap, base * 2 ** max(attempt - 1, 0))
+        return min(cap, delay * random.uniform(0.75, 1.25))
+
+    def _backoff(self, job_id: str, seconds: float) -> bool:
+        """Sleep in short slices; return False if the job was cancelled meanwhile."""
+        remaining = seconds
+        while remaining > 0:
+            step = min(1.0, remaining)
+            time.sleep(step)
+            remaining -= step
+            latest = self.repo.get_job(job_id)
+            if not latest or latest["status"] != "queued":
+                return False
+        return True
+
     def _worker(self) -> None:
         while True:
             job_id = self._queue.get()
@@ -136,6 +227,10 @@ class DownloadManager:
             finally:
                 self._queue.task_done()
 
+    def _archive_path(self, key: str) -> Path:
+        archive_dir = self.settings.archive_dir or self.settings.db_path.parent / "archives"
+        return archive_dir / f"{key}.txt"
+
     def _run(self, job: dict[str, Any]) -> None:
         job_id = job["id"]
         category = safe_category(job["category"]) if job["category"] else ""
@@ -146,8 +241,22 @@ class DownloadManager:
             return
         remote = ["--remote-components", "ejs:github"] if self.settings.enable_remote_components else []
         ffmpeg = ["--ffmpeg-location", self.settings.ffmpeg_path] if self.settings.ffmpeg_path else []
-        command = [self.settings.yt_dlp, "--newline", "--no-colors", "--progress", *remote, *ffmpeg,
-                   "--print", "after_move:__YTPI_TITLE__%(title)s", "-P", str(destination)]
+        playlist_mode = effective_playlist_mode(job["url"])
+        has_list = bool(youtube_ids(job["url"])[1])
+        playlist_flag = ["--yes-playlist" if playlist_mode == "playlist" else "--no-playlist"] if has_list else []
+        in_playlist_folder = has_list and playlist_mode == "playlist"
+        # The media and thumbnail templates must bound the title identically: _embed_thumbnail
+        # derives "<media stem>-thumb.jpg" and would not find a differently truncated sidecar.
+        limit = self.settings.max_filename_bytes
+        title_field = f"%(title).{limit}B"
+        prefix = f"%(playlist).{limit}B/" if in_playlist_folder else ""
+        media_template = f"{prefix}{title_field}.%(ext)s"
+        thumbnail_template = str(destination / f"{prefix}{title_field}-thumb.%(ext)s")
+        command = [self.settings.yt_dlp, "--newline", "--no-colors", "--progress", "--write-thumbnail",
+                   "--convert-thumbnails", "jpg", *remote, *ffmpeg,
+                   "--output", f"thumbnail:{thumbnail_template}",
+                   "--print", "after_move:__YTPI_TITLE__%(title)s",
+                   "--print", "after_move:__YTPI_FILEPATH__%(filepath)s", "-P", str(destination)]
         if job["audio_only"]:
             command += ["--extract-audio", "--audio-format", job["audio_format"] or "mp3"]
         else:
@@ -155,13 +264,34 @@ class DownloadManager:
             command += ["-f", selector]
             if self.settings.write_auto_subs:
                 command += ["--write-auto-subs", "--sub-langs", "en", "--convert-subs", "srt"]
-        command += ["-o", "%(playlist)s/%(title)s.%(ext)s" if "list=" in job["url"] else "%(title)s.%(ext)s", job["url"]]
+        if self.settings.ffmpeg_strict_experimental:
+            # Older ffmpeg refuses Opus in MP4/WebM without this ("Could not write header", error -22).
+            command += ["--postprocessor-args", "ffmpeg:-strict -2"]
+        if self.settings.cookies_file:
+            command += ["--cookies", self.settings.cookies_file]
+        if self.settings.user_agent:
+            command += ["--user-agent", self.settings.user_agent]
+        if self.settings.source_address:
+            command += ["--source-address", self.settings.source_address]
+        if self.settings.min_sleep_interval > 0:
+            command += ["--min-sleep-interval", f"{self.settings.min_sleep_interval:g}"]
+        if self.settings.sleep_requests > 0:
+            command += ["--sleep-requests", f"{self.settings.sleep_requests:g}"]
+        archive_key = ""
+        if in_playlist_folder:
+            archive_key = playlist_archive_key(job["url"])
+            if archive_key:
+                archive_path = self._archive_path(archive_key)
+                archive_path.parent.mkdir(parents=True, exist_ok=True)
+                command += ["--download-archive", str(archive_path)]
+        command += [*playlist_flag, "-o", media_template, job["url"]]
         attempt_count = int(job.get("attempt_count") or 0) + 1
         self.repo.update_job(job_id, status="downloading", stage="Preparing", error="", started_at=now_iso(), attempt_count=attempt_count)
         playlist = self.repo.playlist_for_job(job_id)
         if playlist:
             self.repo.set_playlist_sync(playlist["id"], "syncing", job_id)
         output: list[str] = []
+        stats = {"discovered": 0, "downloaded": 0, "existing": 0, "failed": 0}
         process: subprocess.Popen[str] | None = None
         try:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -178,6 +308,17 @@ class DownloadManager:
                     fields["title"] = title.group(1).strip()
                     if self.repo.playlist_for_job(job_id):
                         self.repo.update_playlist_name(job["url"], title.group(1).strip())
+                filepath = _FILEPATH.search(clean)
+                if filepath:
+                    fields["filename"] = filepath.group(1).strip()
+                    stats["downloaded"] += 1
+                if _ARCHIVED.search(clean):
+                    stats["existing"] += 1
+                if clean.startswith("ERROR:"):
+                    stats["failed"] += 1
+                items = _PLAYLIST_ITEMS.search(clean)
+                if items:
+                    stats["discovered"] = int(items.group(1))
                 progress = _parse_progress_line(clean)
                 if progress:
                     fields["progress"] = progress["progress"]
@@ -205,22 +346,44 @@ class DownloadManager:
             latest = self.repo.get_job(job_id)
             if latest and latest["status"] == "cancelled":
                 return
+            if playlist and archive_key:
+                stats["discovered"] = max(stats["discovered"], stats["downloaded"] + stats["existing"] + stats["failed"])
+                self.repo.update_playlist_results(playlist["id"], stats["discovered"], stats["downloaded"],
+                                                  stats["existing"], stats["failed"])
             if returncode == 0:
+                thumbnail_message = None
+                latest = self.repo.get_job(job_id)
+                filename = latest.get("filename", "") if latest else ""
+                if filename:
+                    thumbnail_message = self._embed_thumbnail(Path(filename))
+                if thumbnail_message:
+                    output.append(thumbnail_message)
                 self.repo.update_job(job_id, status="finished", stage="Finished", progress=100,
                                      output=self._output_tail(output), finished_at=now_iso())
                 playlist = self.repo.playlist_for_job(job_id)
                 if playlist:
                     self.repo.set_playlist_sync(playlist["id"], "successful", job_id, success=True)
             elif attempt_count <= self.settings.max_retries:
-                message = f"yt-dlp exited with code {returncode}. Retrying ({attempt_count}/{self.settings.max_retries})…"
-                self.repo.update_job(job_id, status="queued", stage="Retry scheduled", error=message,
-                                     output=self._output_tail(output), finished_at=None)
+                blocked = detect_rate_limit(output)
+                delay = self._rate_limit_delay(attempt_count) if blocked else 0
+                if blocked:
+                    message = (f"{_RATE_LIMIT_MESSAGES[blocked]} Backing off {delay:.0f}s before retry "
+                               f"({attempt_count}/{self.settings.max_retries})…")
+                else:
+                    message = f"yt-dlp exited with code {returncode}. Retrying ({attempt_count}/{self.settings.max_retries})…"
+                self.repo.update_job(job_id, status="queued", stage="Backing off" if blocked else "Retry scheduled",
+                                     error=message, output=self._output_tail(output), finished_at=None)
                 playlist = self.repo.playlist_for_job(job_id)
                 if playlist:
                     self.repo.set_playlist_sync(playlist["id"], "requested", job_id)
+                if blocked and not self._backoff(job_id, delay):
+                    return
                 self._queue.put(job_id)
             else:
-                self.repo.update_job(job_id, status="error", stage="Failed", error="\n".join(output[-8:]) or f"yt-dlp exited with {returncode}",
+                blocked = detect_rate_limit(output)
+                tail = "\n".join(output[-8:]) or f"yt-dlp exited with {returncode}"
+                error = f"{_RATE_LIMIT_MESSAGES[blocked]}\n{tail}" if blocked else tail
+                self.repo.update_job(job_id, status="error", stage="Rate limited" if blocked else "Failed", error=error,
                                      output=self._output_tail(output), finished_at=now_iso())
                 playlist = self.repo.playlist_for_job(job_id)
                 if playlist:

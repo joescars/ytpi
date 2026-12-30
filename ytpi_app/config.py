@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 
 DEFAULT_CIDRS = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128"
 QUALITIES = {"max", "2160", "1440", "1080", "720", "480"}
 AUDIO_FORMATS = {"mp3", "wav"}
+PLAYLIST_MODES = {"auto", "playlist"}
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,18 @@ class Settings:
     enable_remote_components: bool
     block_private_urls: bool
     write_auto_subs: bool = False
+    max_filename_bytes: int = 200
+    ffmpeg_strict_experimental: bool = False
+    archive_dir: Path | None = None
+    # Optional yt-dlp anti-block settings; all off by default.
+    cookies_file: str = ""
+    user_agent: str = ""
+    source_address: str = ""
+    min_sleep_interval: float = 0
+    sleep_requests: float = 0
+    # Jittered backoff before retrying 429/402/403 failures (seconds; 0 disables).
+    rate_limit_backoff_seconds: int = 5
+    rate_limit_backoff_cap_seconds: int = 60
 
 
 def _integer(name: str, default: int, minimum: int) -> int:
@@ -42,7 +58,27 @@ def _integer(name: str, default: int, minimum: int) -> int:
     return max(value, minimum)
 
 
+def playlist_archive_key(url: str) -> str:
+    """Return a filesystem-safe archive name for a playlist URL's ``list=`` id, or "" for non-playlist URLs."""
+    playlist_id = parse_qs(urlparse(url).query).get("list", [""])[0].strip()
+    if not playlist_id:
+        return ""
+    key = re.sub(r"[^A-Za-z0-9_-]", "_", playlist_id)[:100]
+    if key != playlist_id:
+        key = f"{key}-{hashlib.sha1(playlist_id.encode()).hexdigest()[:10]}"
+    return key
+
+
+def _number(name: str, default: float, minimum: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return max(value, minimum) if value == value else default
+
+
 def load_settings() -> Settings:
+    db_path = Path(os.getenv("YTPI_DB_PATH", "./data/jobs.db")).resolve()
     cidrs = tuple(
         ipaddress.ip_network(value.strip(), strict=False)
         for value in os.getenv("YTPI_ALLOWED_CIDRS", DEFAULT_CIDRS).split(",")
@@ -51,7 +87,7 @@ def load_settings() -> Settings:
     return Settings(
         host=os.getenv("YTPI_HOST", "0.0.0.0"),
         port=_integer("YTPI_PORT", 7434, 1),
-        db_path=Path(os.getenv("YTPI_DB_PATH", "./data/jobs.db")).resolve(),
+        db_path=db_path,
         downloads_dir=Path(os.getenv("YTPI_DOWNLOADS_DIR", "./downloads")).resolve(),
         allowed_cidrs=cidrs,
         trust_proxy=os.getenv("YTPI_TRUST_PROXY", "0").lower() in {"1", "true", "yes", "on"},
@@ -67,6 +103,16 @@ def load_settings() -> Settings:
         enable_remote_components=os.getenv("YTPI_ENABLE_REMOTE_COMPONENTS", "1").lower() not in {"0", "false", "no", "off"},
         block_private_urls=os.getenv("YTPI_BLOCK_PRIVATE_URLS", "0").lower() in {"1", "true", "yes", "on"},
         write_auto_subs=os.getenv("YTPI_WRITE_AUTO_SUBS", "0").lower() in {"1", "true", "yes", "on"},
+        max_filename_bytes=_integer("YTPI_MAX_FILENAME_BYTES", 200, 20),
+        ffmpeg_strict_experimental=os.getenv("YTPI_FFMPEG_STRICT_EXPERIMENTAL", "0").lower() in {"1", "true", "yes", "on"},
+        archive_dir=Path(os.getenv("YTPI_ARCHIVE_DIR", str(db_path.parent / "archives"))).resolve(),
+        cookies_file=os.getenv("YTPI_COOKIES_FILE", "").strip(),
+        user_agent=os.getenv("YTPI_USER_AGENT", "").strip(),
+        source_address=os.getenv("YTPI_SOURCE_ADDRESS", "").strip(),
+        min_sleep_interval=_number("YTPI_MIN_SLEEP_INTERVAL", 0, 0),
+        sleep_requests=_number("YTPI_SLEEP_REQUESTS", 0, 0),
+        rate_limit_backoff_seconds=_integer("YTPI_RATE_LIMIT_BACKOFF_SECONDS", 5, 0),
+        rate_limit_backoff_cap_seconds=_integer("YTPI_RATE_LIMIT_BACKOFF_CAP_SECONDS", 60, 0),
     )
 
 
@@ -106,3 +152,36 @@ def valid_media_url(value: str, block_private: bool = False) -> bool:
         return True
     except ValueError:
         return False
+
+
+def youtube_ids(url: str) -> tuple[str, str]:
+    """Return (video_id, playlist_id) parsed from a URL's host, path, and query; either may be empty."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    values = parse_qs(parsed.query)
+    playlist_id = values.get("list", [""])[0].strip()
+    path = parsed.path.rstrip("/")
+    if host in YOUTUBE_HOSTS:
+        return (values.get("v", [""])[0].strip() if path == "/watch" else ""), playlist_id
+    if host == "youtu.be":
+        return path.lstrip("/"), playlist_id
+    return "", playlist_id
+
+
+def effective_playlist_mode(url: str) -> str:
+    """Return "single" or "playlist". A link that names a video (watch?v=...&list=...) is one video; a bare list= link is a playlist."""
+    video_id, playlist_id = youtube_ids(url)
+    return "single" if video_id or not playlist_id else "playlist"
+
+
+def resolve_playlist_request(url: str, requested: str = "auto") -> str:
+    """Apply the per-request playlist choice by rewriting a video+list link to its canonical playlist URL.
+
+    With "auto" the URL is untouched (video+list stays a single video); with "playlist" a
+    watch?v=...&list=... link becomes https://www.youtube.com/playlist?list=... so the intent is
+    carried by the URL itself (retries, restarts, and saved playlists all agree).
+    """
+    video_id, playlist_id = youtube_ids(url)
+    if requested == "playlist" and video_id and playlist_id:
+        return f"https://www.youtube.com/playlist?list={quote(playlist_id, safe='')}"
+    return url
